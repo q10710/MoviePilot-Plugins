@@ -67,7 +67,7 @@ class HitAndRunQ(_PluginBase):
     # 插件图标
     plugin_icon = "https://raw.githubusercontent.com/q10710/MoviePilot-Plugins/main/icons/hitandrunq.png"
     # 插件版本
-    plugin_version = "2.2.11"
+    plugin_version = "2.2.12"
     # 插件作者
     plugin_author = "Q"
     # 作者主页
@@ -83,7 +83,8 @@ class HitAndRunQ(_PluginBase):
     plugin_manager = None
     sites_helper = None
     site_oper = None
-    torrent_helper = None
+    # TorrentHelper 缓存，统一通过 torrent_helper 属性访问，避免持有失效的下载器引用
+    _torrent_helper: Optional[TorrentHelper] = None
     downloader_helper = None
     # H&R助手配置
     _hnr_config = None
@@ -192,6 +193,31 @@ class HitAndRunQ(_PluginBase):
             if context:
                 contexts[name] = context
         return contexts
+
+    @property
+    def torrent_helper(self) -> Optional[TorrentHelper]:
+        """
+        当前下载器对应的 TorrentHelper 实例
+
+        插件加载时下载器可能尚未就绪（此时为 None），运行中下载器也可能因重连被替换，
+        因此每次访问时校验并重建，避免长期持有一个已失效的下载器引用。
+        """
+        downloader = self.downloader
+        if not downloader:
+            # 下载器不可用时返回缓存值（可能为 None），由调用方判空后跳过本轮
+            return self._torrent_helper
+
+        if self._torrent_helper is None or self._torrent_helper.downloader is not downloader:
+            self._torrent_helper = TorrentHelper(downloader)
+
+        return self._torrent_helper
+
+    @torrent_helper.setter
+    def torrent_helper(self, value: Optional[TorrentHelper]) -> None:
+        """
+        兼容旧代码中 self.torrent_helper = ... 的赋值写法
+        """
+        self._torrent_helper = value
 
     def get_state(self) -> bool:
         return self._hnr_config and self._hnr_config.enabled
@@ -1381,6 +1407,10 @@ class HitAndRunQ(_PluginBase):
         """
         if not self._hnr_config or not self._hnr_config.get_downloaders():
             logger.warning("尚未配置下载器，跳过本轮检查")
+            return
+
+        torrent_helper = self.torrent_helper
+        if not torrent_helper:
             return
 
         with lock:
