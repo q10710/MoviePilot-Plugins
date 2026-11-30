@@ -41,7 +41,7 @@ class SeedSourceGuard(_PluginBase):
     plugin_desc = ("检测本地源文件是否有下载器在做种、下载器是否存在文件丢失的无效做种或"
                    "tracker 全部失败的做种任务；连续N天异常可通知或按策略处置，杜绝无效做种与孤儿文件。")
     plugin_icon = "https://raw.githubusercontent.com/q10710/MoviePilot-Plugins/main/icons/seedsourceguard.png"
-    plugin_version = "1.1.33"
+    plugin_version = "1.1.34"
     plugin_label = "下载管理"
     plugin_author = "Q"
     author_url = "https://github.com/q10710"
@@ -73,6 +73,13 @@ class SeedSourceGuard(_PluginBase):
     _site_offline_delete: bool = False
     # 整站失联超期删除天数：0 表示永不删除（仅提醒）；填 30/50 等自定义天数
     _site_offline_delete_days: int = 0
+    # 非全补全：发现带「非全」标签的任务时，自动把跳过文件恢复为普通下载
+    _autofix_enabled: bool = True
+    _autofix_tag: str = "非全"
+    # 非全补全独立巡检间隔（分钟）：与红种检测解耦，高频轻量执行
+    _AUTOFIX_INTERVAL_MINUTES: int = 15
+    # 非全补全独立防重入锁：与主检测的 _running 分开，互不挤占
+    _autofix_running: bool = False
 
     # 红种做种保护：单下载器红种占做种候选数比例达标时视为站点/网络故障，本轮只通知不处置
     _RED_PROTECT_RATIO: float = 0.8
@@ -177,6 +184,9 @@ class SeedSourceGuard(_PluginBase):
             self._site_offline_delete_days = max(0, int(config.get("site_offline_delete_days") or 0))
         except (TypeError, ValueError):
             self._site_offline_delete_days = 0
+        # 非全补全：开关与标签名；标签名需与下载器助手的「非全选标签」一致才能联动
+        self._autofix_enabled = bool(config.get("autofix_enabled", True))
+        self._autofix_tag = str(config.get("autofix_tag") or "非全").strip()
 
     @staticmethod
     def _build_cron(times: int) -> str:
@@ -631,6 +641,44 @@ class SeedSourceGuard(_PluginBase):
                             },
                         ],
                     },
+                    _section("非全补全", "mdi-select-all"),
+                    {
+                        "component": "VRow",
+                        "content": [
+                            {
+                                "component": "VCol",
+                                "props": {"cols": 12, "md": 4},
+                                "content": [
+                                    {
+                                        "component": "VSwitch",
+                                        "props": {
+                                            "model": "autofix_enabled",
+                                            "label": "启用非全补全",
+                                            "hint": ("每 15 分钟巡检一次：发现带非全标签的种子，"
+                                                     "自动恢复其跳过文件下载；补齐后标签由下载器助手自动摘除，"
+                                                     "避免部分下载导致红种与反复重下。"),
+                                            "persistent-hint": True,
+                                        },
+                                    }
+                                ],
+                            },
+                            {
+                                "component": "VCol",
+                                "props": {"cols": 12, "md": 4},
+                                "content": [
+                                    {
+                                        "component": "VTextField",
+                                        "props": {
+                                            "model": "autofix_tag",
+                                            "label": "非全标签名",
+                                            "hint": "需与下载器助手的「非全选标签」保持一致才能联动。",
+                                            "persistent-hint": True,
+                                        },
+                                    }
+                                ],
+                            },
+                        ],
+                    },
                 ],
             }
         ], {
@@ -652,6 +700,8 @@ class SeedSourceGuard(_PluginBase):
             "site_offline_alert_days": 7,
             "site_offline_delete": False,
             "site_offline_delete_days": 0,
+            "autofix_enabled": True,
+            "autofix_tag": "非全",
         }
 
     def get_page(self) -> Optional[List[dict]]:
@@ -1133,6 +1183,12 @@ class SeedSourceGuard(_PluginBase):
                     "name": "做种守卫检测",
                     "trigger": CronTrigger.from_crontab(self._cron),
                     "func": self._run_scheduled,
+                },
+                {
+                    "id": "SeedSourceGuardAutofix",
+                    "name": "非全补全",
+                    "trigger": CronTrigger.from_crontab("*/15 * * * *"),
+                    "func": self._run_autofix,
                 }
             ]
         return []
@@ -1151,6 +1207,101 @@ class SeedSourceGuard(_PluginBase):
         定时任务便永远停留在「仅检测」而从不执行已配置的删除/移动。
         """
         self._run_check(handle=True)
+
+    def _run_autofix(self) -> None:
+        """非全补全定时入口：把带非全标签任务的跳过文件恢复为普通下载。
+
+        与红种检测完全解耦（独立防重入锁与独立定时），只调整文件优先级，
+        不触碰删除/移动等处置逻辑；补全完成后由下载器助手按
+        「选定大小 ≥ 总大小」自动摘除非全标签，随后转移做种才会接手。
+        """
+        if not self._enabled or not self._autofix_enabled:
+            return
+        if getattr(self, "_autofix_running", False):
+            logger.debug("非全补全上一轮仍在执行，本轮跳过（防重入）")
+            return
+        self._autofix_running = True
+        try:
+            self._autofix_inner()
+        except Exception as err:
+            logger.error(f"非全补全执行失败：{err}", exc_info=True)
+        finally:
+            self._autofix_running = False
+
+    def _autofix_inner(self) -> None:
+        """扫描参与下载器中带非全标签的任务，把 priority=0 的文件恢复下载。
+
+        仅处理提供 set_files 能力的下载器（qBittorrent）；文件清单中
+        priority 小于等于 0 的即被跳过的文件，恢复为 1 后下载器继续补齐。
+        """
+        if not self._autofix_tag:
+            return
+        try:
+            helper = self._get_helper()
+        except Exception as err:
+            logger.warning(f"非全补全：下载器助手不可用，本轮跳过：{err}")
+            return
+        services = helper.get_services(name_filters=self._downloaders or None)
+        if not services:
+            return
+        fixed_count = 0
+        file_count = 0
+        fixed_names: List[str] = []
+        for name, service in services.items():
+            instance = getattr(service, "instance", None)
+            if instance is None or not hasattr(instance, "set_files"):
+                continue
+            try:
+                if hasattr(instance, "is_inactive") and instance.is_inactive():
+                    continue
+                torrents, error = instance.get_torrents()
+            except Exception as err:
+                logger.debug(f"非全补全：读取下载器 {name} 任务失败：{err}")
+                continue
+            if error or not torrents:
+                continue
+            for torrent in torrents or []:
+                try:
+                    raw_tags = torrent.get("tags") or torrent.get("labels") or []
+                    if isinstance(raw_tags, (list, tuple)):
+                        tags = {str(tag).strip() for tag in raw_tags}
+                    else:
+                        tags = {tag.strip() for tag in str(raw_tags).split(",") if tag.strip()}
+                    if self._autofix_tag not in tags:
+                        continue
+                    hash_value = str(torrent.get("hash") or torrent.get("hashString") or "")
+                    if not hash_value:
+                        continue
+                    files = instance.get_files(hash_value)
+                    if not files:
+                        continue
+                    skip_ids = [
+                        f.get("id") for f in files
+                        if isinstance(f, dict) and f.get("id") is not None
+                        and int(f.get("priority") or 0) <= 0
+                    ]
+                    if not skip_ids:
+                        continue
+                    if instance.set_files(torrent_hash=hash_value, file_ids=skip_ids, priority=1):
+                        fixed_count += 1
+                        file_count += len(skip_ids)
+                        fixed_names.append(str(torrent.get("name") or hash_value)[:80])
+                        logger.info(
+                            f"非全补全：[{name}] {torrent.get('name')} "
+                            f"已恢复 {len(skip_ids)} 个跳过文件")
+                except Exception as err:
+                    logger.debug(f"非全补全：处理任务失败（{name}）：{err}")
+                    continue
+        if fixed_count and self._notify:
+            lines = "\n".join(f"  - {item}" for item in fixed_names[:5])
+            if fixed_count > 5:
+                lines += f"\n  - 等共 {fixed_count} 个任务，请到下载器查看"
+            self.post_message(
+                title="做种守卫 · 非全补全",
+                text=(f"已恢复 {fixed_count} 个任务的跳过文件（共 {file_count} 个文件）：\n{lines}\n"
+                      "全部下载完成后，「非全」标签将由下载器助手自动摘除。"),
+                mtype=NotificationType.SiteMessage,
+            )
 
     # ── 调度与命令 ────────────────────────────────────────────
 
