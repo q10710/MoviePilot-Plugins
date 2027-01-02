@@ -101,7 +101,7 @@ class BestVersionGuard(_PluginBase):
                    "普通订阅库缺集自动对账回退补齐（删掉的文件被订阅重新补回）；"
                    "TMDB+豆瓣+站点多源完结信号，严取消门槛（连续确认），误取消自动重开自愈。")
     plugin_icon = "https://raw.githubusercontent.com/q10710/MoviePilot-Plugins/main/icons/bestversionguard.png"
-    plugin_version = "2.10.2"
+    plugin_version = "2.10.3"
     plugin_label = "订阅"
     plugin_author = "Q"
     author_url = "https://github.com/q10710"
@@ -1131,17 +1131,22 @@ class BestVersionGuard(_PluginBase):
             return None
 
     def _resolve_library_item_id(self, season: int, title: str, year: str,
-                                 media_id: Optional[str]) -> Optional[str]:
+                                 media_id: Optional[str],
+                                 server: Optional[str] = None) -> Optional[str]:
         """按媒体身份从本地媒体库索引取媒体服务器条目 ID（与主程序查库口径一致）。
 
         只按标题查询时，媒体服务器模块在拿不到条目 ID 的前提下会退回「标题严格相等」匹配；
         库内条目名与 TMDB 中文名不一致时（例如库内为英文名 The Agency、TMDB 中文名「传奇办公室」）
         该匹配必然失败，导致「库内已全集」被误判为「库内没有」。带条目 ID 后再查可精确命中。
+
+        server 非空时只取该服务器的条目 ID：条目 ID 是服务器各自的原生标识，
+        把一台服务器的 ID 传给另一台必然查不到，只会换来「缓存ID失效」告警和标题回退。
         """
         if MediaServerOper is None or not media_id:
             return None
         try:
             return MediaServerOper().get_item_id(
+                server=server,
                 title=title,
                 year=year,
                 mtype=MediaType.TV.value,
@@ -1187,18 +1192,23 @@ class BestVersionGuard(_PluginBase):
                               media_id: Optional[str] = None) -> Set[int]:
         """取媒体库中该季已入库的集号（所有已启用媒体服务器取并集）。
 
-        主口径：完整媒体身份 + 本地索引条目 ID（条目名不一致也能命中）；
-        再按已启用的每台媒体服务器逐台查询取并集——任一服务器上有该集就算存在（可播放），
-        避免只看第一台服务器而把另一台还有的集误判为缺失；
-        都没命中时按原方式（不带条目 ID）再查一次兜底。
+        逐台服务器查询时只用该服务器自己的条目 ID：条目 ID 是服务器原生标识，
+        把 A 服务器的 ID 传给 B 服务器查不到，只会产生「缓存ID失效」告警并退化成按标题搜索。
+        一台都没有命中时，再按原方式（不带条目 ID、不限定服务器）兜底。
         """
         resolved_id = str(media_id or tmdbid)
-        itemid = self._resolve_library_item_id(season, title, year, resolved_id)
-        episodes = self._query_media_exists(season, title, year,
-                                            media_id=resolved_id, itemid=itemid)
+        episodes: Set[int] = set()
         for server_name in self._library_server_names():
+            server_itemid = self._resolve_library_item_id(
+                season, title, year, resolved_id, server=server_name)
             episodes |= self._query_media_exists(season, title, year,
-                                                 media_id=resolved_id, server=server_name)
+                                                 media_id=resolved_id,
+                                                 itemid=server_itemid,
+                                                 server=server_name)
+        if not episodes:
+            itemid = self._resolve_library_item_id(season, title, year, resolved_id)
+            episodes = self._query_media_exists(season, title, year,
+                                                media_id=resolved_id, itemid=itemid)
         if not episodes:
             episodes = self._query_media_exists(season, title, year)
         return episodes
